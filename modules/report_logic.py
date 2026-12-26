@@ -1,11 +1,12 @@
 import pandas as pd
 import config
 from modules import utils
-import time
 import numpy as np
+from pathlib import Path
 import models.RuneLSTM
 import models.RuneTrainer
 import modules.rune_plots
+
 def load_report(report_type: str, weights:list=[
                                             0.94, # "profit" 0
                                             0.03,  # "sold" 1
@@ -111,76 +112,111 @@ def get_dip_score(df: pd.DataFrame, alpha: float = 1.02, merge_id: str = 'id') -
 
     return df
 
+SHOCK_REPORT_COLUMNS = [
+    "name",
+    "avgHighPrice",
+    "avgLowPrice",
+    "low",
+    "limit",
+    "total_volume",
+    "potential_profit",
+    "ROI",
+    "good",
+]
+
+
+def _empty_shock_report(message: str) -> pd.DataFrame:
+    report = pd.DataFrame(columns=SHOCK_REPORT_COLUMNS)
+    report.attrs["message"] = message
+    return report
+
+
+def _build_shock_report(
+    daily_df: pd.DataFrame,
+    hourly_df: pd.DataFrame,
+    latest_df: pd.DataFrame,
+    item_mapping_df: pd.DataFrame,
+    as_of: pd.Timestamp,
+) -> pd.DataFrame:
+    hourly = hourly_df[["id", "avgLowPrice"]].rename(
+        columns={"avgLowPrice": "hourlyLowPrice"}
+    )
+    latest = latest_df[["id", "low", "lowTime"]].copy()
+    latest["lowTime"] = pd.to_datetime(latest["lowTime"], utc=True, errors="coerce")
+    items = item_mapping_df[["id", "name", "limit"]]
+
+    report = daily_df.merge(items, on="id", how="left")
+    report = report.merge(latest, on="id", how="left")
+    report = report.merge(hourly, on="id", how="left")
+    numeric_columns = [
+        "id",
+        "avgHighPrice",
+        "avgLowPrice",
+        "minVol",
+        "total_volume",
+        "limit",
+        "low",
+        "hourlyLowPrice",
+    ]
+    report[numeric_columns] = report[numeric_columns].apply(pd.to_numeric, errors="coerce")
+
+    report["low_tax"] = (report["avgLowPrice"] * config.TAX_RATE).clip(
+        upper=config.TAX_LIMIT
+    ).round(0)
+    report["low_tax"] = report["low_tax"].where(
+        report["low_tax"] >= config.TAX_MINIMUM,
+        0,
+    )
+    bond_mask = report["id"] == 13190
+    report.loc[bond_mask, "low_tax"] += report.loc[bond_mask, "avgHighPrice"] * 0.1
+
+    report["profit_per_unit"] = report["avgLowPrice"] - report["low"] - report["low_tax"]
+    report["ROI"] = 100 * report["profit_per_unit"] / report["low"]
+    report["potential_profit"] = (
+        report["profit_per_unit"] * np.minimum(report["limit"], report["minVol"]) / 1000
+    )
+
+    as_of = pd.Timestamp(as_of)
+    as_of = as_of.tz_localize("UTC") if as_of.tzinfo is None else as_of.tz_convert("UTC")
+    trade_age_minutes = (as_of - report["lowTime"]).dt.total_seconds() / 60
+    report["good"] = (
+        (report["hourlyLowPrice"] > report["low"] * config.SHOCK_PRICE_CONFIRMATION_MULTIPLIER)
+        & (report["low"] > 0)
+        & (report["potential_profit"] * 1000 >= config.SHOCK_MIN_ESTIMATED_PROFIT_GP)
+        & trade_age_minutes.between(0, config.SHOCK_MAX_TRADE_AGE_MINUTES)
+    ).fillna(False)
+
+    return report[SHOCK_REPORT_COLUMNS].sort_values(
+        ["good", "potential_profit"],
+        ascending=[False, False],
+    ).reset_index(drop=True)
+
+
 def load_dip_report() -> pd.DataFrame:
-    '''
-    The dip report attempts to detect price shocks. These shocks represent latest lows that do not reflect the general price of the item.
-    Will aim to buy at the latest low and sell at the 5min daily low avg
-    '''
-    # Get needed tables
+    """Report latest-low dips against the 24-hour low-price average."""
     daily_csv = f"{config.DATA_DIR}time_series_24h.csv"
     hourly_csv = f"{config.DATA_DIR}time_series_1h.csv"
     latest_csv = f"{config.DATA_DIR}time_series_latest.csv"
     item_mapping_csv = f"{config.DATA_DIR}item_mapping.csv"
 
-    # Load in each dataframe
     daily_df = pd.read_csv(daily_csv)
     hourly_df = pd.read_csv(hourly_csv)
     latest_df = pd.read_csv(latest_csv)
     item_mapping_df = pd.read_csv(item_mapping_csv)
+    as_of = pd.Timestamp.now(tz="UTC")
 
-    # Only need the id, name and limit columns
-    needed_item_cols = ["id", "name", "limit"]
-    item_mapping_df = item_mapping_df[needed_item_cols]
+    for cache_path in (daily_csv, hourly_csv):
+        cache_time = pd.Timestamp(Path(cache_path).stat().st_mtime, unit="s", tz="UTC")
+        cache_age_minutes = (as_of - cache_time).total_seconds() / 60
+        if (
+            cache_age_minutes < -5
+            or cache_age_minutes > config.SHOCK_MAX_BULK_CACHE_AGE_MINUTES
+        ):
+            return _empty_shock_report(
+                "The daily or hourly cache is stale. Update the data cache before scanning for shocks."
+            )
 
-    # Extract needed components from the hourly and daily dfs
-    hourly_df['hourlyLowPrice'] = hourly_df['avgLowPrice']
-    hourly_df['hourlyHighPrice'] =  hourly_df['avgHighPrice']
-    hourly_cols = ['id', 'hourlyLowPrice', 'hourlyHighPrice']
-    hourly_df = hourly_df[hourly_cols]
-
-    # Begin building the report df using 5m data as the base
-    # Merge time_series df and item_mapping to get the report df
-    report_df = pd.merge(left=daily_df, right=item_mapping_df, on='id', how='left')
-
-    report_df = pd.merge(left=report_df, right=latest_df, on='id', how='left')
-
-    # Merge the hourly to get data on recent spikes
-    report_df = pd.merge(left=report_df, right=hourly_df, on='id', how='left')
-
-    # Since will be selling at avglow, need a min tax 
-    TAX_LIMIT = 5000000
-    TAX_RATE = 0.02 # 12% tax for items above 100
-    MIN_TAX = 1
-    # Tax rounds down to nearest int.
-    report_df['low_tax'] = round((report_df["avgLowPrice"] * TAX_RATE).clip(upper=TAX_LIMIT), 0)
-
-    report_df['low_tax'] = report_df['low_tax'].where(report_df['low_tax'] >= MIN_TAX, 0)
-
-    # Add an additional 10% of the high value if it is a bond
-    report_df.loc[report_df['id'] == 13190, 'low_tax'] += report_df[report_df['id'] == 13190]["avgHighPrice"] * 0.1
-
-    # Calculate the profit_per_unit. Assume will buy at latest low and sell at avg low
-    report_df['profit_per_unit'] = report_df['avgLowPrice'] - report_df['low'] - report_df['low_tax']
-
-    # Calc an ROI for the dip specifically
-    report_df['ROI'] = (report_df['profit_per_unit'] / report_df['low']) * 100
-
-    # Use buy limit to get potential purchase from using 1 buy slot. Limit b Can it in k units
-    report_df['potential_profit'] = (report_df['profit_per_unit'] * np.minimum(report_df['limit'], report_df['minVol'])) / 1000
-
-    # Consturct a dip signal'
-    alpha = 1.02
-    report_df['good'] = report_df['hourlyLowPrice'] > (report_df['low'] * alpha)
-
-    # Clean up 
-    ideal_cols = ['name', 'avgHighPrice', 'avgLowPrice', 'low', 'limit', 'total_volume', 'potential_profit', 'ROI', 'good']
-
-    report_df = report_df[ideal_cols]
-
-    # Apply sort by signal
-    report_df = report_df.sort_values(by=["good", "potential_profit"], ascending=[False, False])
-
-    return report_df
+    return _build_shock_report(daily_df, hourly_df, latest_df, item_mapping_df, as_of)
 
 
 def load_high_alch_report() -> pd.DataFrame:
@@ -341,13 +377,10 @@ def model_single_item_report(item_report_df:pd.DataFrame, item_report_type:str):
                 # Add the delta between the current low price and predicted high price
                 single_item_pred_df['current_low'] = item_report_df[item_report_df['timestamp'] == item_report_df['timestamp'].max()]['avgLowPrice'].iloc[0]
                 # Since will be selling at avglow, need a min tax 
-                TAX_LIMIT = 5000000
-                TAX_RATE = 0.02 # 2% tax for items above 100
-                MIN_TAX = 1
                 # Tax rounds down to nearest int.
-                single_item_pred_df['tax'] = round((single_item_pred_df["avgHighPrice"] * TAX_RATE).clip(upper=TAX_LIMIT), 0)
+                single_item_pred_df['tax'] = round((single_item_pred_df["avgHighPrice"] * config.TAX_RATE).clip(upper=config.TAX_LIMIT), 0)
 
-                single_item_pred_df['tax'] = single_item_pred_df['tax'].where(single_item_pred_df['tax'] >= MIN_TAX, 0)
+                single_item_pred_df['tax'] = single_item_pred_df['tax'].where(single_item_pred_df['tax'] >= config.TAX_MINIMUM, 0)
 
                 single_item_pred_df['future-margin'] = (single_item_pred_df['avgHighPrice'] - single_item_pred_df['tax']) - single_item_pred_df['current_low']
 
@@ -371,23 +404,6 @@ def time_series_cache():
 
         time_series_csv.to_csv(output_file, index=False)
 
-        # Wait a moment between each api call
-        time.sleep(1)
-    
-    # Reload the item mapping
-    outputFile = f"{config.DATA_DIR}item_mapping.csv"
-
-    url = f"https://prices.runescape.wiki/api/v1/osrs/mapping"
-
-    r = utils.get_API_request(url=url, headers=config.HEADERS)
-
-    itemMapCSV = utils.extract_item_mapping(r=r)
-
-    itemMapCSV.to_csv(outputFile, index=False)
-
-    # Wait a moment between each api call
-    time.sleep(1)
-    
     # Update latest
     output_file = f"{config.DATA_DIR}time_series_latest.csv"
     url = 'https://prices.runescape.wiki/api/v1/osrs/latest'
@@ -402,7 +418,7 @@ def time_series_cache():
 def get_profit(buy_value: float, sell_value:float, vol:int = 1):
      
      
-     tax = min((sell_value *0.02), 5000000)
+     tax = min((sell_value * config.TAX_RATE), config.TAX_LIMIT)
 
      margin = sell_value - tax - buy_value
 

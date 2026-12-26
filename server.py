@@ -1,7 +1,14 @@
 import streamlit as st
 import pandas as pd
-from functions import *
-from datetime import datetime
+from modules.report_logic import (
+    get_profit,
+    load_report,
+    load_single_item_report,
+    load_specific_report,
+    model_single_item_report,
+    time_series_cache,
+)
+from modules import trade_journal
 import config
 
 
@@ -127,7 +134,9 @@ def start_server():
         st.sidebar.text_input(label="Profit Value", value=str(profit))
     
     #-----------TABS----------------
-    tab1, tab2, tab3 = st.tabs(["📊 General Report", "📊 Specific Report", "📈 Single-Item Report"])
+    tab1, tab2, tab3, tab4 = st.tabs(
+        ["📊 General Report", "📊 Specific Report", "📈 Single-Item Report", "🧾 Trade Journal"]
+    )
     
     with tab1:
         if not report_df.empty:
@@ -141,9 +150,24 @@ def start_server():
     with tab2:
         if not specific_report_df.empty:
             st.subheader(f"Results for {specific_report_type}")
+            if specific_report_type == "Shock-Report":
+                st.caption(
+                    "Good results use the 24-hour average low as the after-tax exit target, "
+                    "require hourly average low to exceed the latest low by 2%, and estimate "
+                    f"at least {config.SHOCK_MIN_ESTIMATED_PROFIT_GP:,} GP profit. "
+                    "Potential profit is shown in thousands of GP."
+                )
+            report_note = specific_report_df.attrs.get("note")
+            if report_note:
+                st.caption(report_note)
             st.dataframe(specific_report_df.reset_index(drop=True), hide_index=True)
         else:
-            st.info("Select a report type and click Generate Report.")
+            st.info(
+                specific_report_df.attrs.get(
+                    "message",
+                    "Select a report type and click Generate Report.",
+                )
+            )
     with tab3:
         st.subheader("Single Item Report")
         if not item_report_df.empty:
@@ -154,5 +178,140 @@ def start_server():
                 st.dataframe(single_item_pred_df.reset_index(drop=True), hide_index=True)
             st.subheader("Historical table")
             st.dataframe(item_report_df.reset_index(drop=True), hide_index=True)
+
+    with tab4:
+        st.subheader("Trade Journal")
+        item_mapping_df = pd.read_csv(f"{config.DATA_DIR}item_mapping.csv")
+        journal_items = item_mapping_df[["id", "name"]].dropna().drop_duplicates("id")
+        item_options = [
+            (int(row.id), str(row.name))
+            for row in journal_items.itertuples(index=False)
+        ]
+        positions, sales = trade_journal.load_journal()
+
+        form_col1, form_col2 = st.columns(2)
+        with form_col1:
+            st.markdown("#### Log a buy")
+            with st.form("trade_journal_buy"):
+                selected_item = st.selectbox(
+                    "Item",
+                    options=item_options,
+                    format_func=lambda item: f"{item[1]} (ID {item[0]})",
+                )
+                buy_quantity = st.number_input(
+                    "Quantity bought",
+                    min_value=1,
+                    value=1,
+                    step=1,
+                )
+                buy_unit_price = st.number_input(
+                    "Buy price per item (GP)",
+                    min_value=1,
+                    value=1,
+                    step=1,
+                )
+                buy_submitted = st.form_submit_button("Log buy")
+                if buy_submitted:
+                    try:
+                        trade_journal.add_purchase(
+                            item_id=selected_item[0],
+                            item_name=selected_item[1],
+                            quantity=buy_quantity,
+                            unit_price=buy_unit_price,
+                        )
+                    except ValueError as error:
+                        st.error(str(error))
+                    else:
+                        st.success("Buy logged.")
+
+        open_positions = positions.loc[positions["remaining_quantity"] > 0]
+        with form_col2:
+            st.markdown("#### Log a sale")
+            if open_positions.empty:
+                st.info("Log a buy to create an open position.")
+            else:
+                position_labels = {
+                    int(row.position_id): (
+                        f"{row.item_name} — {int(row.remaining_quantity)} remaining "
+                        f"at {int(row.buy_unit_price):,} GP/item "
+                        f"(bought {row.bought_at})"
+                    )
+                    for row in open_positions.itertuples(index=False)
+                }
+                with st.form("trade_journal_sale"):
+                    position_id = st.selectbox(
+                        "Open buy position",
+                        options=list(position_labels),
+                        format_func=lambda selected_id: position_labels[selected_id],
+                    )
+                    selected_position = open_positions.loc[
+                        open_positions["position_id"] == position_id
+                    ].iloc[0]
+                    sale_quantity = st.number_input(
+                        "Quantity sold",
+                        min_value=1,
+                        max_value=int(selected_position["remaining_quantity"]),
+                        value=int(selected_position["remaining_quantity"]),
+                        step=1,
+                        key=f"trade_journal_sale_quantity_{position_id}",
+                    )
+                    sale_unit_price = st.number_input(
+                        "Sell price per item (GP)",
+                        min_value=1,
+                        value=1,
+                        step=1,
+                        key=f"trade_journal_sale_price_{position_id}",
+                    )
+                    sale_submitted = st.form_submit_button("Log sale")
+                    if sale_submitted:
+                        try:
+                            trade_journal.add_sale_fill(
+                                position_id=position_id,
+                                quantity=sale_quantity,
+                                unit_price=sale_unit_price,
+                            )
+                        except ValueError as error:
+                            st.error(str(error))
+                        else:
+                            st.success("Sale logged.")
+
+        positions, sales = trade_journal.load_journal()
+        open_positions = positions.loc[positions["remaining_quantity"] > 0]
+        metric1, metric2, metric3 = st.columns(3)
+        metric1.metric("Open positions", len(open_positions))
+        metric2.metric(
+            "Items remaining",
+            f"{int(open_positions['remaining_quantity'].sum()):,}",
+        )
+        metric3.metric(
+            "Realized profit",
+            f"{positions['realized_profit_gp'].sum():,.0f} GP",
+        )
+
+        st.markdown("#### Position history")
+        position_columns = [
+            "item_name",
+            "bought_at",
+            "bought_quantity",
+            "buy_unit_price",
+            "sold_quantity",
+            "remaining_quantity",
+            "avg_sell_unit_price",
+            "tax_paid_gp",
+            "realized_profit_gp",
+            "status",
+        ]
+        st.dataframe(positions[position_columns], hide_index=True)
+
+        st.markdown("#### Sale fills")
+        sale_columns = [
+            "item_name",
+            "sold_at",
+            "quantity",
+            "sell_unit_price",
+            "tax_paid_gp",
+            "realized_profit_gp",
+        ]
+        st.dataframe(sales[sale_columns], hide_index=True)
 if __name__ == "__main__":
     start_server()
